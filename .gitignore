@@ -1,0 +1,5 @@
+key.txt
+*.log
+notice.txt
+__pycache__/
+hold.txt
