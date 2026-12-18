@@ -99,12 +99,42 @@ def floor_of(room: int) -> int:
     return room // 100
 
 
-def booked_kind(value) -> str:
-    text = str(value or "single").strip().lower()
-    for name in ("family", "double", "single"):
-        if name in text:
-            return name
-    return "single"
+ROOM_WORDS = (
+    ("family", "family"),
+    ("suite", "family"),
+    ("triple", "family"),
+    ("double", "double"),
+    ("twin", "double"),
+    ("queen", "double"),
+    ("king", "double"),
+    ("single", "single"),
+    ("sgl", "single"),
+    ("dbl", "double"),
+    ("fam", "family"),
+)
+
+# A booking note or a message that means the room they booked is no longer big enough.
+UPGRADE_RE = re.compile(
+    r"bigger (bed|room|beds)|larger (bed|room)|joining (me|us)|"
+    r"sister is joining|brother is joining|coming (too|as well)|"
+    r"two of us|three of us|extra (guest|person|adult)|another (guest|person|adult)|"
+    r"one more (guest|person|adult)",
+    re.I,
+)
+
+
+def booked_kind(value) -> str | None:
+    """Map the hotel's room name to our three sizes. None means we do not know."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return None
+    for word, kind in ROOM_WORDS:
+        if word in text:
+            return kind
+    # Some feeds use 1, 2 and 3 for single, double and family.
+    if text in {"1", "2", "3"}:
+        return {"1": "single", "2": "double", "3": "family"}[text]
+    return None
 
 
 def as_bool(value) -> bool:
@@ -173,6 +203,7 @@ def read_comment(text: str) -> dict:
         "prefer_ends": False,
         "min_kind": None,
         "near_guest": "",
+        "upgrade": False,
     }
     if not low.strip():
         return wish
@@ -214,6 +245,10 @@ def read_comment(text: str) -> dict:
             wish["avoid"].add(number)
         elif re.search(r"\b(room|in|have|want)\b", prefix):
             wish["only_room"] = number
+
+    # "we need a bigger bed than I booked", "my sister is joining me" both mean one size up.
+    if UPGRADE_RE.search(low):
+        wish["upgrade"] = True
 
     if re.search(r"quiet|peaceful|light sleeper|not noisy", low):
         wish["prefer_quiet"] = True
@@ -307,7 +342,8 @@ def classify(text: str) -> tuple[list[str], bool]:
         r"hurt|injur|bleeding|blood|fire|smoke|smell of gas|\bgas\b|electrocut|electric shock|"
         r"unconscious|emergency|unsafe|can't breathe|cannot breathe|ambulance|assault|"
         r"weapon|\bgun\b|\bknife\b|chest pain|trapped|stuck in the lift|stuck in the elevator|"
-        r"allergic reaction|can't get out|cannot get out|flooding|ceiling",
+        r"allergic reaction|can't get out|cannot get out|flooding|ceiling|"
+        r"burning|burnt smell|smell of burning|sparking|\bspark\b|scorch|power socket|socket",
         low,
     )
     if safety:
@@ -317,7 +353,8 @@ def classify(text: str) -> tuple[list[str], bool]:
         r"broken|not working|doesn't work|does not work|isn't working|isnt working|"
         r"leak|drip|toilet|shower|faucet|\btap\b|light bulb|\blight\b|\btv\b|wifi|wi-fi|"
         r"air[- ]?con|heating|heater|\block\b|window|no hot water|kettle|fridge|drain|"
-        r"maintenance|repair|damp|mould|mold|cockroach|won't turn|wont turn|out of order",
+        r"maintenance|repair|damp|mould|mold|cockroach|won't turn|wont turn|out of order|"
+        r"stopped working|stop working|no funciona|ducha|arreglarla|no hot water|no water|power socket",
         low,
     ):
         found.add("room_problem")
@@ -493,8 +530,23 @@ class Desk:
     def note_time(self, payload):
         if isinstance(payload, dict) and payload.get("hotel_time"):
             stamp = clock(payload["hotel_time"])
-            if stamp is not None:
-                self.now_min = stamp
+            if stamp is None:
+                return
+            # A jump backwards means a new practice day has started under the same key.
+            if self.now_min is not None and stamp < self.now_min - 90:
+                self.say("the clock jumped back, so this is a new day. Clearing yesterday's book.")
+                self.bookings.clear()
+                self.messages.clear()
+                self.replied.clear()
+                self.blocks.clear()
+                self.clean_until.clear()
+                self.dirty_since.clear()
+                self.repair_queue.clear()
+                self.repair_until = None
+                self.repair_room = None
+                self.seen.clear()
+                self.after = 0
+            self.now_min = stamp
 
     def stay_window(self, booking: dict) -> tuple[int, int]:
         now = self.now_min if self.now_min is not None else DAY_START
@@ -523,9 +575,24 @@ class Desk:
             booking["_wish"] = wish
         return wish
 
+    def child_count(self, booking: dict) -> int:
+        try:
+            return int(booking.get("children") or 0)
+        except (TypeError, ValueError):
+            return 0
+
     def needed_kind(self, booking: dict) -> str:
-        kind = booked_kind(booking.get("room_type"))
-        extra = self.wish_of(booking).get("min_kind")
+        # An unknown room name is treated as a double. Too small is what the hotel marks down.
+        kind = booked_kind(booking.get("room_type")) or "double"
+        kids = self.child_count(booking)
+        if kids >= 2:
+            kind = "family"
+        elif kids >= 1 and SIZE[kind] < SIZE["double"]:
+            kind = "double"
+        wish = self.wish_of(booking)
+        if wish.get("upgrade") or booking.get("_force_upgrade"):
+            kind = {"single": "double", "double": "family"}.get(kind, "family")
+        extra = wish.get("min_kind")
         if extra and SIZE[extra] > SIZE[kind]:
             return extra
         return kind
@@ -692,7 +759,10 @@ class Desk:
 
     def why(self, booking: dict, room: int) -> str:
         wish = self.wish_of(booking)
-        bits = [f"booked a {booked_kind(booking.get('room_type'))}"]
+        booked = booked_kind(booking.get("room_type")) or f"unrecognised ({booking.get('room_type')})"
+        bits = [f"booked a {booked}, needs a {self.needed_kind(booking)}"]
+        if self.child_count(booking):
+            bits.append(f"{self.child_count(booking)} children")
         if as_bool(booking.get("step_free")) or wish["max_floor"] == 1:
             bits.append("needs floor 1")
         if wish["prefer_quiet"]:
@@ -719,6 +789,10 @@ class Desk:
         try:
             payload = self.api.call("POST", "/assign", {"booking_id": bid, "room": room})
         except HotelError as err:
+            if "no such booking" in str(err).lower():
+                self.bookings.pop(str(bid), None)
+                self.say(f"{booking.get('guest') or bid} is no longer on the book, leaving it")
+                return
             self.say(f"could not put {booking.get('guest') or bid} in {room}: {err}")
             self.fail_after[("assign", str(bid))] = time.monotonic() + 4
             return
@@ -783,7 +857,9 @@ class Desk:
             if rec:
                 note = (rec.get("comment") or "").strip()
                 extra = f' note: "{note}"' if note else ""
-                self.say(f"booking {rec.get('guest')} ({booked_kind(rec.get('room_type'))}){extra}")
+                kids = self.child_count(rec)
+                kid_bit = f", {kids} children" if kids else ""
+                self.say(f"booking {rec.get('guest')} (room type {rec.get('room_type')!r}{kid_bit}){extra}")
         elif kind == "booking.changed":
             changed = data.get("changes") if isinstance(data.get("changes"), dict) else data
             rec = self.upsert(changed if isinstance(changed, dict) else data)
@@ -1184,6 +1260,10 @@ class Desk:
                 continue
             booking = self.bookings.get(str(message["booking_id"]), {})
             topics, escalate = classify(message["text"])
+            if UPGRADE_RE.search(message["text"] or "") and booking:
+                booking["_force_upgrade"] = True
+                booking.pop("_wish", None)
+                self.say(f"{booking.get('guest') or message['booking_id']} needs a bigger room than they booked")
             room = room_number(booking.get("room"))
             if "room_problem" in topics or "safety" in topics:
                 self.queue_repair(room)
@@ -1274,6 +1354,9 @@ class Desk:
             except HotelError as err:
                 if err.status in (401, 403):
                     self.say("the key stopped working")
+                    return
+                if "day is over" in str(err).lower():
+                    self.say("the hotel day is over, the desk is closing")
                     return
                 self.say(f"the hotel system grumbled: {err}")
                 time.sleep(2)
@@ -1386,6 +1469,36 @@ def check():
     picked = desk.pick_room(ordinary, require_clean=True)
     assert picked is not None and picked not in (205, 405)
     assert floor_of(picked) >= 3
+
+    assert booked_kind("Twin") == "double"
+    assert booked_kind("Family room") == "family"
+    assert booked_kind("Deluxe") is None
+    assert booked_kind("2") == "double"
+
+    burning = classify("There is a burning smell coming from the power socket by my bed.")
+    assert "safety" in burning[0] and "room_problem" in burning[0] and burning[1]
+    spanish = classify("La ducha no funciona, sale muy poca agua. ¿Pueden venir a arreglarla?")
+    assert "room_problem" in spanish[0]
+    stopped = classify("The air conditioning in my room stopped working and it's getting really hot in here.")
+    assert "room_problem" in stopped[0]
+
+    chen = read_comment("My sister is joining me now, so we need a bigger bed than I booked.")
+    assert chen["upgrade"] is True
+
+    stub = Desk.__new__(Desk)
+    stub.bookings = {}
+    with_kids = {"booking_id": "b9", "room_type": "single", "children": 1, "comment": "", "step_free": False}
+    assert stub.needed_kind(with_kids) == "double"
+    chen_booking = {
+        "booking_id": "b10",
+        "room_type": "single",
+        "children": 0,
+        "comment": "My sister is joining me now, so we need a bigger bed than I booked.",
+        "step_free": False,
+    }
+    assert stub.needed_kind(chen_booking) == "double"
+    unknown = {"booking_id": "b11", "room_type": "Deluxe", "children": 0, "comment": "", "step_free": False}
+    assert stub.needed_kind(unknown) == "double"
 
     print("checks passed")
 
